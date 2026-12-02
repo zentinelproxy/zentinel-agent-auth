@@ -1,6 +1,6 @@
 [package]
 name = "zentinel-agent-auth"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.94.1"
 authors = ["Zentinel Contributors"]
@@ -19,7 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Zentinel protocol
-zentinel-agent-protocol = "0.6"
+zentinel-agent-protocol = "0.6.69"
 zentinel-common = "0.5"
 
 # Async runtime
