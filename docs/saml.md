@@ -4,14 +4,17 @@
 > signature is verified against `idp-certificate-pem` (or the signing
 > certificate in `idp-metadata-xml`) with libxmlsec1 and exclusive c14n, and
 > only signed content is read. A response is accepted only if it answers an
-> AuthnRequest this agent issued in the last 10 minutes, is addressed to
+> AuthnRequest this agent issued in the last 10 minutes to the browser that
+> posts it (see [Request Cookie](#request-cookie)), is addressed to
 > `acs-url`, comes from `idp-entity-id`, names this SP as its audience, and
-> its assertion was not used before. Not supported: encrypted assertions,
-> IdP-initiated SSO, `idp-metadata-url` (it is not fetched), signed
-> AuthnRequests, and Single Logout. Outstanding AuthnRequests are kept in
-> memory, so the IdP's answer must reach the agent instance that sent the
-> user there. See
-> [zentinel-agent-auth#6](https://github.com/zentinelproxy/zentinel-agent-auth/issues/6).
+> neither the request nor the assertion was answered before. Not supported:
+> encrypted assertions, IdP-initiated SSO, `idp-metadata-url` (it is not
+> fetched), signed AuthnRequests, and Single Logout. The request cookie is
+> signed with a key generated in memory when the agent starts, so the IdP's
+> answer must reach the agent instance that sent the user there, and a
+> restart fails logins in progress (they are retried). See
+> [zentinel-agent-auth#6](https://github.com/zentinelproxy/zentinel-agent-auth/issues/6)
+> and [#14](https://github.com/zentinelproxy/zentinel-agent-auth/issues/14).
 
 This guide covers SAML 2.0 Single Sign-On (SSO) configuration for the Zentinel Auth Agent.
 
@@ -45,6 +48,7 @@ The agent acts as a SAML Service Provider (SP), supporting SP-initiated SSO with
     │               │◀──────────────┤              │
     │               │               │              │
     │ 302 Redirect to IdP           │              │
+    │ + request cookie              │              │
     │◀──────────────┤               │              │
     │               │               │              │
     │ GET /sso?SAMLRequest=...      │              │
@@ -52,7 +56,8 @@ The agent acts as a SAML Service Provider (SP), supporting SP-initiated SSO with
     │               │               │              │
     │         (User authenticates at IdP)          │
     │               │               │              │
-    │ POST /saml/acs (SAMLResponse) │              │
+    │ POST /saml/acs (SAMLResponse, │              │
+    │   request cookie)             │              │
     ├──────────────▶│               │              │
     │               │ Process ACS   │              │
     │               ├──────────────▶│              │
@@ -121,7 +126,7 @@ The agent acts as a SAML Service Provider (SP), supporting SP-initiated SSO with
 | `cookie-path` | string | `/` | Cookie path |
 | `cookie-secure` | bool | `true` | Require HTTPS (Secure flag) |
 | `cookie-http-only` | bool | `true` | Prevent JavaScript access |
-| `cookie-same-site` | string | `Lax` | SameSite policy |
+| `cookie-same-site` | string | `Lax` | SameSite policy of the session cookie (the request cookie is always `None` with `Secure`, see below) |
 | **Security Settings** |
 | `allow-unsigned-assertions` | bool | `false` | Must stay `false`: `true` is rejected |
 | `clock-skew-secs` | int | `300` | Tolerance for clock differences (5 min) |
@@ -300,6 +305,41 @@ Example cookie:
 Set-Cookie: zentinel_saml_session=a1b2c3d4e5f6...; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=28800
 ```
 
+## Request Cookie
+
+When the agent sends a browser to the IdP it also sets a cookie naming the
+AuthnRequest, and the ACS accepts a response only if its `InResponseTo` is a
+request named in the cookie the posting browser sends. This stops login CSRF:
+an attacker's signed response, answering a request from the attacker's own
+browser, does not log in a victim it is auto-posted from.
+
+The cookie holds the state itself, `<request-id>.<issued>.<hmac>` (HMAC-SHA256
+under a random key held in memory), so nothing is stored per redirect and
+unauthenticated requests cannot crowd out real users' pending logins. It
+keeps the four newest requests of a browser, so logins started in several
+tabs each complete, and each expires 10 minutes after it was issued. After a
+successful login the answered request is removed from it.
+
+| Attribute | Value | Why |
+|-----------|-------|-----|
+| Name | `<session-cookie-name>_request` | `zentinel_saml_session_request` by default |
+| `Domain`, `Path` | `cookie-domain`, `cookie-path` | As the session cookie; the path must cover `acs-path` |
+| `HttpOnly` | always | |
+| `SameSite` | `None` | The IdP posts its response cross-site (HTTP-POST binding), and browsers do not send `Lax` or `Strict` cookies on a cross-site POST |
+| `Secure` | with `cookie-secure` | Browsers refuse `SameSite=None` without `Secure` |
+| `Max-Age` | `600` | |
+
+The cookie authenticates nothing on its own, so being sent cross-site gives
+nothing away. With `cookie-secure` off (plain-HTTP development) the cookie has
+no `SameSite` attribute: browsers that default to `Lax` then send it on the
+IdP's POST only if the IdP is on the same site or, in Chromium, within two
+minutes of the redirect, so use HTTPS for a cross-site IdP.
+
+Example cookie:
+```
+Set-Cookie: zentinel_saml_session_request=_id5f0c...7a.1797000000.9b1e...; Path=/; Secure; SameSite=None; HttpOnly; Max-Age=600
+```
+
 ## Security Considerations
 
 ### Production Checklist
@@ -330,6 +370,13 @@ The `clock-skew-secs` setting (default 5 minutes) allows for time differences be
 **"SAML assertion has expired"**
 - Assertion too old by the time it's processed
 - Check network latency, clock sync
+
+**"no SAML login is pending in this browser"**
+- The response reached the ACS without the request cookie, or more than
+  10 minutes after the redirect, or after the agent restarted
+- Check that `cookie-path` covers `acs-path`, that the ACS is served over
+  HTTPS (the cookie is `Secure`), and that the IdP posts to the same agent
+  instance that redirected the user
 
 **"SAML assertion replay detected"**
 - User refreshed the ACS page

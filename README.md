@@ -211,9 +211,10 @@ Zentinel config. Treat them as experimental:
 - SAML 2.0 SP-initiated SSO: every response must be signed by the IdP
   certificate in `idp-certificate-pem` (or `idp-metadata-xml`), verified with
   libxmlsec1 (exclusive c14n); only the signed content is read, and the
-  response must answer an AuthnRequest this agent issued, for `acs-url`, from
-  `idp-entity-id`, once. `RelayState` only redirects to a path on this site.
-  Details and limits in [`docs/saml.md`](docs/saml.md).
+  response must answer an AuthnRequest this agent issued to the same browser
+  (named in a signed, 10-minute `<session-cookie-name>_request` cookie), for
+  `acs-url`, from `idp-entity-id`, once. `RelayState` only redirects to a path
+  on this site. Details and limits in [`docs/saml.md`](docs/saml.md).
 - SCIM 2.0 user store (redb) that can block deactivated OIDC users. Its
   endpoint takes the static bearer token (compared in constant time) or an
   OIDC token carrying `required-scope` (default `scim`; cannot be empty).

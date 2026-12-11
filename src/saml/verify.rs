@@ -14,8 +14,10 @@
 //!   reads);
 //! - the root is a single `samlp:Response`, carrying exactly one
 //!   `saml:Assertion`, as a direct child, and no `EncryptedAssertion`;
-//! - no ID value occurs twice (`ID` or `xml:id`), so a `#ref` cannot resolve
-//!   to an attacker's copy of the signed element (signature wrapping);
+//! - no element carries more than one ID attribute (`ID`, `id`, `xml:id` or
+//!   any namespaced `ID`), and no ID value occurs twice, so a `#ref` cannot
+//!   resolve to an attacker's copy of the signed element (signature
+//!   wrapping);
 //! - every signature is a direct child of the Response or of the Assertion,
 //!   has exactly one `Reference`, and that Reference names the ID of the
 //!   element it sits in (an enveloped signature over its own parent);
@@ -97,6 +99,11 @@ pub fn check_response_structure(xml: &str) -> Result<()> {
         }
 
         // `ID` is what SAML uses; `xml:id` is an ID to libxml2 as well.
+        // `get_properties` is keyed by local name, so `ID="a" x:ID="b"`
+        // would show one of the two values: refuse such an element first.
+        if id_attribute_count(&node) > 1 {
+            bail!("SAML response has an element with more than one ID attribute");
+        }
         for (name, value) in node.get_properties() {
             if (name == "ID" || name == "id") && !ids.insert(value.clone()) {
                 bail!("SAML response contains the ID {value:?} more than once");
@@ -162,6 +169,29 @@ pub fn check_response_structure(xml: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// How many attributes of `node` have the local name `ID` or `id`, whatever
+/// their namespace.
+fn id_attribute_count(node: &Node) -> usize {
+    let mut count = 0;
+    // SAFETY: `node` is a live element of a document that outlives this
+    // call; its attribute list and their names are owned by libxml2 and only
+    // read here.
+    unsafe {
+        let mut attr = (*node.node_ptr()).properties;
+        while !attr.is_null() {
+            let name = (*attr).name;
+            if !name.is_null() {
+                let name = std::ffi::CStr::from_ptr(name as *const std::ffi::c_char).to_bytes();
+                if name == b"ID" || name == b"id" {
+                    count += 1;
+                }
+            }
+            attr = (*attr).next;
+        }
+    }
+    count
 }
 
 /// Refuse input libxml2 would not read as UTF-8: NUL characters (an

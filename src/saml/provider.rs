@@ -6,10 +6,13 @@
 //! - every XML signature in it verifies against the configured IdP signing
 //!   certificate (samael / libxmlsec1, exclusive c14n), and only the signed
 //!   content is read;
-//! - it answers an AuthnRequest this provider issued (`InResponseTo`), names
-//!   this SP's ACS URL as `Destination`, comes from the configured IdP
-//!   entity, is addressed to this SP (`Audience`) and is within its validity
-//!   window;
+//! - it answers an AuthnRequest this provider issued, in the last
+//!   [`REQUEST_TTL_SECS`] seconds, to the browser that posts it (its
+//!   `InResponseTo` names a request in that browser's request cookie, see
+//!   [`super::binding`]), and that request was not answered before;
+//! - it names this SP's ACS URL as `Destination`, comes from the configured
+//!   IdP entity, is addressed to this SP (`Audience`) and is within its
+//!   validity window;
 //! - its assertion has not been used before.
 #![allow(dead_code)]
 
@@ -19,20 +22,15 @@ use chrono::{Duration, Utc};
 use samael::metadata::EntityDescriptor;
 use samael::service_provider::{ServiceProvider, ServiceProviderBuilder};
 use std::collections::HashMap;
-use std::sync::{Mutex, RwLock};
-use std::time::Instant;
+use std::sync::RwLock;
 use tracing::{debug, info};
 
+use super::binding::{
+    unix_now, PendingRequest, RequestBinding, MAX_PENDING_PER_BROWSER, REQUEST_TTL_SECS,
+};
 use super::config::SamlConfig;
 use super::verify::check_response_structure;
 use crate::session::{Session, SessionStore};
-
-/// How long an issued AuthnRequest may be answered.
-const AUTHN_REQUEST_TTL: std::time::Duration = std::time::Duration::from_secs(600);
-
-/// At most this many AuthnRequests are outstanding; the oldest are forgotten
-/// first (their logins then fail and are retried, nothing is let through).
-const MAX_OUTSTANDING_REQUESTS: usize = 10_000;
 
 const BEARER: &str = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
 
@@ -42,8 +40,18 @@ pub struct SamlProvider {
     config: RwLock<SamlConfig>,
     /// samael service provider holding the IdP signing certificate(s).
     sp: RwLock<Option<ServiceProvider>>,
-    /// IDs of AuthnRequests issued and not yet answered.
-    outstanding: Mutex<HashMap<String, Instant>>,
+    /// Binds issued AuthnRequests to the browser they were sent to.
+    binding: RequestBinding,
+}
+
+/// Where to send a browser to log in, and the cookie that binds the
+/// AuthnRequest to it.
+#[derive(Debug)]
+pub struct AuthnRedirect {
+    /// The IdP URL carrying the AuthnRequest (HTTP-Redirect binding).
+    pub url: String,
+    /// `Set-Cookie` value of the request cookie.
+    pub set_cookie: String,
 }
 
 /// Escape a value for use in an XML attribute or text node.
@@ -136,7 +144,7 @@ impl SamlProvider {
         Ok(Self {
             config: RwLock::new(config),
             sp: RwLock::new(sp),
-            outstanding: Mutex::new(HashMap::new()),
+            binding: RequestBinding::new()?,
         })
     }
 
@@ -163,45 +171,39 @@ impl SamlProvider {
         Ok(())
     }
 
-    /// Remember an issued AuthnRequest ID.
-    pub(crate) fn remember_request(&self, id: &str) {
-        let Ok(mut outstanding) = self.outstanding.lock() else {
-            return;
-        };
-        let now = Instant::now();
-        outstanding.retain(|_, issued| now.duration_since(*issued) < AUTHN_REQUEST_TTL);
-        while outstanding.len() >= MAX_OUTSTANDING_REQUESTS {
-            let Some(oldest) = outstanding
-                .iter()
-                .min_by_key(|(_, issued)| **issued)
-                .map(|(id, _)| id.clone())
-            else {
-                break;
-            };
-            outstanding.remove(&oldest);
+    /// The AuthnRequests the browser sending `cookie_header` may answer.
+    fn pending_requests(
+        &self,
+        config: &SamlConfig,
+        cookie_header: Option<&str>,
+        now: u64,
+    ) -> Vec<PendingRequest> {
+        cookie_header
+            .and_then(|h| config.parse_request_cookie(h))
+            .map(|value| self.binding.decode(&value, now))
+            .unwrap_or_default()
+    }
+
+    /// `Set-Cookie` value carrying `pending` (deleting the cookie if empty).
+    fn request_cookie(&self, config: &SamlConfig, pending: &[PendingRequest]) -> String {
+        if pending.is_empty() {
+            config.build_request_cookie("", 0)
+        } else {
+            config.build_request_cookie(&self.binding.encode(pending), REQUEST_TTL_SECS)
         }
-        outstanding.insert(id.to_string(), now);
     }
 
-    /// IDs of AuthnRequests that may still be answered.
-    fn outstanding_requests(&self) -> Vec<String> {
-        let Ok(outstanding) = self.outstanding.lock() else {
-            return Vec::new();
-        };
-        let now = Instant::now();
-        outstanding
-            .iter()
-            .filter(|(_, issued)| now.duration_since(**issued) < AUTHN_REQUEST_TTL)
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
-    /// An AuthnRequest is answered at most once.
-    fn consume_request(&self, id: &str) -> bool {
-        self.outstanding
-            .lock()
-            .map(|mut o| o.remove(id).is_some())
-            .unwrap_or(false)
+    /// The request cookie once `answered` has been answered: the browser's
+    /// other pending logins (other tabs) stay.
+    pub fn request_cookie_after_login(
+        &self,
+        cookie_header: Option<&str>,
+        answered: &str,
+    ) -> Result<String> {
+        let config = self.config()?;
+        let mut pending = self.pending_requests(&config, cookie_header, unix_now());
+        pending.retain(|p| p.request_id != answered);
+        Ok(self.request_cookie(&config, &pending))
     }
 
     /// Check if SAML is enabled.
@@ -217,8 +219,15 @@ impl SamlProvider {
             .map_err(|_| anyhow!("Config lock poisoned"))
     }
 
-    /// Create an AuthnRequest and return the redirect URL to the IdP.
-    pub fn create_authn_request(&self, relay_state: Option<&str>) -> Result<String> {
+    /// Create an AuthnRequest for the browser sending `cookie_header`: the
+    /// redirect URL to the IdP, and the request cookie binding the request
+    /// to that browser (keeping its other pending logins).
+    pub fn create_authn_request(
+        &self,
+        relay_state: Option<&str>,
+        cookie_header: Option<&str>,
+    ) -> Result<AuthnRedirect> {
+        let now = unix_now();
         let config = self.config()?;
 
         let idp_sso_url = config
@@ -228,7 +237,16 @@ impl SamlProvider {
 
         // Build a simple SAML AuthnRequest XML
         let request_id = format!("_id{}", uuid::Uuid::new_v4());
-        self.remember_request(&request_id);
+        let mut pending = self.pending_requests(&config, cookie_header, now);
+        pending.truncate(MAX_PENDING_PER_BROWSER - 1);
+        pending.insert(
+            0,
+            PendingRequest {
+                request_id: request_id.clone(),
+                issued: now,
+            },
+        );
+        let set_cookie = self.request_cookie(&config, &pending);
         let issue_instant = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
         let authn_request = format!(
@@ -259,18 +277,29 @@ impl SamlProvider {
         }
 
         debug!(url = %url, "Created SAML AuthnRequest redirect");
-        Ok(url)
+        Ok(AuthnRedirect { url, set_cookie })
     }
 
-    /// Process a SAML Response from the IdP ACS POST.
+    /// Process a SAML Response from the IdP ACS POST, sent by the browser
+    /// whose `Cookie` header is `cookie_header`.
     ///
     /// Returns the extracted user ID and attributes on success.
     pub fn process_response(
         &self,
         saml_response: &str,
+        cookie_header: Option<&str>,
         session_store: &SessionStore,
     ) -> Result<ProcessedAssertion> {
         let config = self.config()?;
+        let now_secs = unix_now();
+
+        // Only a response to a login this browser started can be accepted
+        // (login CSRF); without one there is nothing to verify.
+        let pending = self.pending_requests(&config, cookie_header, now_secs);
+        if pending.is_empty() {
+            bail!("no SAML login is pending in this browser (missing or expired request cookie)");
+        }
+        let outstanding: Vec<&str> = pending.iter().map(|p| p.request_id.as_str()).collect();
 
         // Decode the response
         let response_xml = BASE64
@@ -292,10 +321,8 @@ impl SamlProvider {
             .map_err(|_| anyhow!("SAML service provider lock poisoned"))?
             .clone()
             .ok_or_else(|| anyhow!("SAML is not enabled"))?;
-        let outstanding = self.outstanding_requests();
-        let outstanding_refs: Vec<&str> = outstanding.iter().map(String::as_str).collect();
         let assertion = sp
-            .parse_xml_response(&response_str, Some(&outstanding_refs))
+            .parse_xml_response(&response_str, Some(&outstanding))
             .map_err(|e| anyhow!("SAML response rejected: {e}"))?;
 
         // Validate timestamps with clock skew tolerance
@@ -332,8 +359,8 @@ impl SamlProvider {
         }
 
         // Web SSO profile: a bearer confirmation for this ACS, answering one
-        // of our requests, and still valid.
-        let request_id = assertion
+        // of this browser's requests, and still valid.
+        let answered = assertion
             .subject
             .as_ref()
             .and_then(|s| s.subject_confirmations.as_ref())
@@ -347,9 +374,10 @@ impl SamlProvider {
                     && d.not_before.is_none_or(|t| now >= t - skew)
                     && d.in_response_to
                         .as_deref()
-                        .is_some_and(|id| outstanding.iter().any(|o| o == id))
+                        .is_some_and(|id| outstanding.contains(&id))
             })
-            .and_then(|d| d.in_response_to.clone())
+            .and_then(|d| d.in_response_to.as_deref())
+            .and_then(|id| pending.iter().find(|p| p.request_id == id))
             .ok_or_else(|| {
                 anyhow!("SAML assertion has no valid bearer confirmation for this ACS")
             })?;
@@ -361,7 +389,7 @@ impl SamlProvider {
         if session_store.is_assertion_used(&assertion_id)? {
             return Err(anyhow!("SAML assertion replay detected"));
         }
-        if !self.consume_request(&request_id) {
+        if !self.binding.consume(answered, now_secs) {
             return Err(anyhow!("SAML response answers a request already answered"));
         }
 
@@ -418,6 +446,7 @@ impl SamlProvider {
         );
 
         Ok(ProcessedAssertion {
+            request_id: answered.request_id.clone(),
             user_id,
             name_id_format,
             assertion_id,
@@ -458,6 +487,8 @@ impl SamlProvider {
 /// Result of processing a SAML assertion.
 #[derive(Debug)]
 pub struct ProcessedAssertion {
+    /// The AuthnRequest this answered.
+    pub request_id: String,
     pub user_id: String,
     pub name_id_format: Option<String>,
     pub assertion_id: String,
@@ -500,15 +531,28 @@ mod tests {
         }
     }
 
-    /// A provider trusting `idp`, waiting on [`REQUEST_ID`].
+    /// A provider trusting `idp`.
     fn provider_for(idp: &Idp) -> SamlProvider {
         let config = SamlConfig {
             idp_certificate_pem: Some(idp.cert_pem()),
             ..test_config()
         };
-        let provider = SamlProvider::new(config).unwrap();
-        provider.remember_request(REQUEST_ID);
-        provider
+        SamlProvider::new(config).unwrap()
+    }
+
+    /// The `Cookie` header of a browser waiting on `request_ids`, issued at
+    /// `issued`.
+    fn browser_waiting_on(provider: &SamlProvider, request_ids: &[&str], issued: u64) -> String {
+        let pending: Vec<PendingRequest> = request_ids
+            .iter()
+            .map(|id| PendingRequest {
+                request_id: id.to_string(),
+                issued,
+            })
+            .collect();
+        let config = provider.config().unwrap();
+        let set_cookie = provider.request_cookie(&config, &pending);
+        set_cookie.split(';').next().unwrap().to_string()
     }
 
     fn store() -> (tempfile::TempDir, SessionStore) {
@@ -522,7 +566,9 @@ mod tests {
         store: &SessionStore,
         xml: &str,
     ) -> Result<ProcessedAssertion> {
-        provider.process_response(&BASE64.encode(xml), store)
+        // The browser that started the logins these tests answer.
+        let cookie = browser_waiting_on(provider, &[REQUEST_ID, "_req-second"], unix_now());
+        provider.process_response(&BASE64.encode(xml), Some(&cookie), store)
     }
 
     #[test]
@@ -544,11 +590,20 @@ mod tests {
         let idp = Idp::new();
         let provider = provider_for(&idp);
 
-        let url = provider.create_authn_request(Some("/dashboard")).unwrap();
+        let redirect = provider
+            .create_authn_request(Some("/dashboard"), None)
+            .unwrap();
+        let url = redirect.url;
         assert!(url.starts_with("https://idp.example.com/sso?"));
         assert!(url.contains("SAMLRequest="));
         assert!(url.contains("RelayState="));
-        assert_eq!(provider.outstanding_requests().len(), 2);
+        assert!(
+            redirect
+                .set_cookie
+                .starts_with("zentinel_saml_session_request=_id"),
+            "{}",
+            redirect.set_cookie
+        );
     }
 
     #[test]
@@ -712,6 +767,29 @@ mod tests {
         assert!(err.contains("more than once"), "{err}");
     }
 
+    /// Two ID attributes on one element (`ID` and a namespaced `ID`) count
+    /// as one under a by-local-name attribute map; they are refused outright.
+    #[test]
+    fn an_element_with_two_id_attributes_is_rejected() {
+        let idp = Idp::new();
+        let provider = provider_for(&idp);
+        let (_dir, store) = store();
+
+        let signed = idp.signed_xml("alice@example.com", REQUEST_ID);
+        let at = signed
+            .find("<saml2:Assertion")
+            .or_else(|| signed.find("<saml:Assertion"))
+            .unwrap();
+        let xml = format!(
+            "{}<Extensions xmlns=\"urn:oasis:names:tc:SAML:2.0:protocol\" \
+             xmlns:x=\"urn:example:x\" ID=\"_one\" x:ID=\"_two\"/>{}",
+            &signed[..at],
+            &signed[at..]
+        );
+        let err = post(&provider, &store, &xml).unwrap_err().to_string();
+        assert!(err.contains("more than one ID attribute"), "{err}");
+    }
+
     /// A comment inside the signed NameID does not change the canonicalised
     /// (and so the signed) text, but can split the text the SP reads.
     #[test]
@@ -769,7 +847,6 @@ mod tests {
             ..test_config()
         };
         let provider = SamlProvider::new(config).unwrap();
-        provider.remember_request(REQUEST_ID);
         assert!(post(
             &provider,
             &store,
@@ -816,7 +893,6 @@ mod tests {
 
         // The unsigned response around it cannot change who is logged in.
         let xml = idp.signed_assertion_xml("alice@example.com", "_req-second");
-        provider.remember_request("_req-second");
         let tampered = xml.replace("alice@example.com", "admin@example.com");
         assert!(post(&provider, &store, &tampered).is_err());
     }
@@ -860,6 +936,169 @@ mod tests {
                     "{encoding}: {e}"
                 ),
             }
+        }
+    }
+
+    /// The request ID in an IdP redirect URL.
+    fn request_id_in(url: &str) -> String {
+        use std::io::Read;
+        let query = url.split_once("SAMLRequest=").unwrap().1;
+        let encoded = urlencoding::decode(query.split('&').next().unwrap()).unwrap();
+        let deflated = BASE64.decode(encoded.as_bytes()).unwrap();
+        let mut xml = String::new();
+        flate2::read::DeflateDecoder::new(deflated.as_slice())
+            .read_to_string(&mut xml)
+            .unwrap();
+        let start = xml.find("ID=\"").unwrap() + 4;
+        xml[start..].split('"').next().unwrap().to_string()
+    }
+
+    /// The `Cookie` header a browser sends after `Set-Cookie: set_cookie`.
+    fn cookie_from(set_cookie: &str) -> String {
+        set_cookie.split(';').next().unwrap().to_string()
+    }
+
+    /// A browser that starts a login can finish it, and the request cookie
+    /// then no longer names the answered request.
+    #[test]
+    fn a_login_started_in_this_browser_completes() {
+        let idp = Idp::new();
+        let provider = provider_for(&idp);
+        let (_dir, store) = store();
+
+        let redirect = provider.create_authn_request(Some("/app"), None).unwrap();
+        let request_id = request_id_in(&redirect.url);
+        let cookie = cookie_from(&redirect.set_cookie);
+
+        let xml = idp.signed_xml("alice@example.com", &request_id);
+        let assertion = provider
+            .process_response(&BASE64.encode(&xml), Some(&cookie), &store)
+            .expect("the browser's own login");
+        assert_eq!(assertion.user_id, "alice@example.com");
+        assert_eq!(assertion.request_id, request_id);
+
+        let after = provider
+            .request_cookie_after_login(Some(&cookie), &request_id)
+            .unwrap();
+        assert!(after.contains("Max-Age=0"), "{after}");
+    }
+
+    /// #14, login CSRF: an attacker's signed response, answering the
+    /// attacker's own request, posted from a browser that did not start that
+    /// login, is refused.
+    #[test]
+    fn a_response_to_a_request_another_browser_started_is_refused() {
+        let idp = Idp::new();
+        let provider = provider_for(&idp);
+        let (_dir, store) = store();
+
+        let attacker = provider.create_authn_request(None, None).unwrap();
+        let attacker_request = request_id_in(&attacker.url);
+        let victim = provider.create_authn_request(None, None).unwrap();
+        let victim_cookie = cookie_from(&victim.set_cookie);
+        let forged = BASE64.encode(idp.signed_xml("attacker@example.com", &attacker_request));
+
+        let other_provider = provider_for(&idp);
+        let foreign = cookie_from(
+            &other_provider
+                .create_authn_request(None, None)
+                .unwrap()
+                .set_cookie,
+        );
+        let tampered = cookie_from(&attacker.set_cookie).replace(&attacker_request, "_id-other");
+
+        for (case, cookie) in [
+            ("no cookie", None),
+            ("unrelated cookie", Some("theme=dark".to_string())),
+            ("victim's pending login", Some(victim_cookie)),
+            ("another agent's cookie", Some(foreign)),
+            ("tampered cookie", Some(tampered)),
+        ] {
+            match provider.process_response(&forged, cookie.as_deref(), &store) {
+                Ok(a) => panic!("{case}: logged in as {}", a.user_id),
+                Err(e) => assert!(
+                    e.to_string().contains("pending")
+                        || e.to_string().contains("InResponseTo")
+                        || e.to_string().contains("bearer confirmation"),
+                    "{case}: {e}"
+                ),
+            }
+        }
+
+        // The attacker's own browser can still use it.
+        let own = cookie_from(&attacker.set_cookie);
+        assert!(provider
+            .process_response(&forged, Some(&own), &store)
+            .is_ok());
+    }
+
+    /// #14, pending-login eviction: redirects for other clients, however
+    /// many, do not touch a real user's pending login.
+    #[test]
+    fn a_flood_of_redirects_does_not_evict_a_pending_login() {
+        let idp = Idp::new();
+        let provider = provider_for(&idp);
+        let (_dir, store) = store();
+
+        let user = provider.create_authn_request(Some("/app"), None).unwrap();
+        let request_id = request_id_in(&user.url);
+        for _ in 0..20_000 {
+            provider.create_authn_request(Some("/app"), None).unwrap();
+        }
+
+        let xml = idp.signed_xml("alice@example.com", &request_id);
+        let cookie = cookie_from(&user.set_cookie);
+        assert!(provider
+            .process_response(&BASE64.encode(&xml), Some(&cookie), &store)
+            .is_ok());
+    }
+
+    /// A request may be answered for REQUEST_TTL_SECS after it was issued.
+    #[test]
+    fn a_request_cookie_expires() {
+        let idp = Idp::new();
+        let provider = provider_for(&idp);
+        let (_dir, store) = store();
+        let xml = BASE64.encode(idp.signed_xml("alice@example.com", REQUEST_ID));
+
+        let expired = browser_waiting_on(&provider, &[REQUEST_ID], unix_now() - REQUEST_TTL_SECS);
+        let err = provider
+            .process_response(&xml, Some(&expired), &store)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pending"), "{err}");
+
+        let live = browser_waiting_on(&provider, &[REQUEST_ID], unix_now() - REQUEST_TTL_SECS + 30);
+        assert!(provider.process_response(&xml, Some(&live), &store).is_ok());
+    }
+
+    /// Logins started in several tabs of one browser each complete; the
+    /// cookie keeps the newest MAX_PENDING_PER_BROWSER.
+    #[test]
+    fn logins_started_in_several_tabs_each_complete() {
+        let idp = Idp::new();
+        let provider = provider_for(&idp);
+        let (_dir, store) = store();
+
+        let mut cookie: Option<String> = None;
+        let mut requests = Vec::new();
+        for _ in 0..MAX_PENDING_PER_BROWSER + 1 {
+            let redirect = provider
+                .create_authn_request(None, cookie.as_deref())
+                .unwrap();
+            requests.push(request_id_in(&redirect.url));
+            cookie = Some(cookie_from(&redirect.set_cookie));
+        }
+        let cookie = cookie.unwrap();
+
+        let (oldest, kept) = requests.split_first().unwrap();
+        let answer = |id: &str| {
+            let xml = BASE64.encode(idp.signed_xml("alice@example.com", id));
+            provider.process_response(&xml, Some(&cookie), &store)
+        };
+        assert!(answer(oldest).is_err(), "the oldest is dropped");
+        for id in kept {
+            assert!(answer(id).is_ok(), "{id}");
         }
     }
 }

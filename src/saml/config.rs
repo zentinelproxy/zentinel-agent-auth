@@ -300,14 +300,52 @@ impl SamlConfig {
 
     /// Parse session ID from cookie header.
     pub fn parse_session_cookie(&self, cookie_header: &str) -> Option<String> {
-        for part in cookie_header.split(';') {
-            let part = part.trim();
-            if let Some(value) = part.strip_prefix(&format!("{}=", self.session_cookie_name)) {
-                return Some(value.to_string());
-            }
-        }
-        None
+        cookie_value(cookie_header, &self.session_cookie_name)
     }
+
+    /// Name of the cookie that binds pending AuthnRequests to the browser
+    /// (see `binding.rs`): the session cookie's name with `_request`.
+    pub fn request_cookie_name(&self) -> String {
+        format!("{}_request", self.session_cookie_name)
+    }
+
+    /// The request cookie's value in a `Cookie` header.
+    pub fn parse_request_cookie(&self, cookie_header: &str) -> Option<String> {
+        cookie_value(cookie_header, &self.request_cookie_name())
+    }
+
+    /// `Set-Cookie` value for the request cookie (`Max-Age=0` deletes it).
+    ///
+    /// The IdP returns its response as a cross-site POST (HTTP-POST binding),
+    /// and browsers do not send `SameSite=Lax` (or `Strict`) cookies on a
+    /// cross-site POST, so this cookie is `SameSite=None`, which browsers
+    /// only accept with `Secure`. It authenticates nothing on its own, so
+    /// sending it cross-site gives nothing away. With `cookie-secure` off
+    /// (plain-HTTP development) `SameSite` is left out: browsers that default
+    /// to `Lax` then send it only to a same-site ACS or, in Chromium, within
+    /// two minutes of it being set. `cookie-same-site` applies to the session
+    /// cookie only.
+    pub fn build_request_cookie(&self, value: &str, max_age_secs: u64) -> String {
+        let mut cookie = format!("{}={}", self.request_cookie_name(), value);
+        if let Some(ref domain) = self.cookie_domain {
+            cookie.push_str(&format!("; Domain={}", domain));
+        }
+        cookie.push_str(&format!("; Path={}", self.cookie_path));
+        if self.cookie_secure {
+            cookie.push_str("; Secure; SameSite=None");
+        }
+        cookie.push_str("; HttpOnly");
+        cookie.push_str(&format!("; Max-Age={}", max_age_secs));
+        cookie
+    }
+}
+
+/// The value of cookie `name` in a `Cookie` header.
+fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
+    cookie_header.split(';').find_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        (key == name).then(|| value.to_string())
+    })
 }
 
 /// JSON configuration for dynamic reconfiguration via on_configure().
@@ -517,5 +555,34 @@ mod tests {
         assert!(cookie.contains("Secure"));
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Lax"));
+    }
+
+    /// The request cookie must reach the ACS on the IdP's cross-site POST.
+    #[test]
+    fn the_request_cookie_is_sent_on_the_idps_cross_site_post() {
+        let config = SamlConfig::default();
+        let cookie = config.build_request_cookie("v", 600);
+        assert_eq!(
+            cookie,
+            "zentinel_saml_session_request=v; Path=/; Secure; SameSite=None; HttpOnly; Max-Age=600"
+        );
+
+        // SameSite=None without Secure is refused by browsers.
+        let insecure = SamlConfig {
+            cookie_secure: false,
+            ..SamlConfig::default()
+        };
+        let cookie = insecure.build_request_cookie("v", 600);
+        assert!(!cookie.contains("SameSite"), "{cookie}");
+        assert!(cookie.contains("HttpOnly"), "{cookie}");
+    }
+
+    #[test]
+    fn the_request_cookie_is_not_the_session_cookie() {
+        let config = SamlConfig::default();
+        let header = "zentinel_saml_session_request=r; zentinel_saml_session=s";
+        assert_eq!(config.parse_session_cookie(header).as_deref(), Some("s"));
+        assert_eq!(config.parse_request_cookie(header).as_deref(), Some("r"));
+        assert_eq!(config.parse_request_cookie("zentinel_saml_session=s"), None);
     }
 }

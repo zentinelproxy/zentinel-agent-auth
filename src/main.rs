@@ -299,6 +299,17 @@ fn is_local_redirect(target: &str) -> bool {
         && !target.chars().any(char::is_control)
 }
 
+/// The request's cookies as one `Cookie` header value. HTTP/2 clients may
+/// send each cookie as its own `cookie` header field.
+fn cookie_header(headers: &HashMap<String, Vec<String>>) -> Option<String> {
+    let cookies: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .flat_map(|(_, v)| v.iter().map(String::as_str))
+        .collect();
+    (!cookies.is_empty()).then(|| cookies.join("; "))
+}
+
 /// The error for a module enabled by any path other than `on_configure`.
 fn unverified_module_error(module: &str) -> anyhow::Error {
     anyhow!(
@@ -386,6 +397,9 @@ pub struct AuthAgent {
     saml_config: RwLock<SamlConfig>,
     /// Buffered request body for ACS/token exchange endpoint.
     body_buffer: RwLock<HashMap<String, Vec<u8>>>,
+    /// `Cookie` header of each ACS POST waiting for its body: it carries the
+    /// SAML request cookie the response is checked against.
+    acs_cookies: RwLock<HashMap<String, Option<String>>>,
     /// OIDC configuration.
     oidc_config: RwLock<OidcConfig>,
     /// OIDC JWKS cache (initialized when OIDC is enabled).
@@ -430,6 +444,7 @@ impl AuthAgent {
             session_store,
             saml_config: RwLock::new(SamlConfig::default()),
             body_buffer: RwLock::new(HashMap::new()),
+            acs_cookies: RwLock::new(HashMap::new()),
             oidc_config: RwLock::new(OidcConfig::default()),
             jwks_cache: RwLock::new(None),
             mtls_config: RwLock::new(MtlsConfig::default()),
@@ -1057,8 +1072,13 @@ impl AuthAgent {
         })
     }
 
-    /// Build SAML redirect response to IdP.
-    fn build_saml_redirect(&self, original_uri: &str) -> Result<AgentResponse> {
+    /// Build SAML redirect response to IdP, binding the AuthnRequest to the
+    /// browser with the request cookie.
+    fn build_saml_redirect(
+        &self,
+        original_uri: &str,
+        headers: &HashMap<String, Vec<String>>,
+    ) -> Result<AgentResponse> {
         let provider_guard = self
             .saml_provider
             .read()
@@ -1068,12 +1088,17 @@ impl AuthAgent {
             .as_ref()
             .ok_or_else(|| anyhow!("SAML provider not initialized"))?;
 
-        let redirect_url = provider.create_authn_request(Some(original_uri))?;
+        let cookies = cookie_header(headers);
+        let redirect = provider.create_authn_request(Some(original_uri), cookies.as_deref())?;
 
         Ok(AgentResponse::block(302, None)
             .add_response_header(HeaderOp::Set {
                 name: "Location".to_string(),
-                value: redirect_url,
+                value: redirect.url,
+            })
+            .add_response_header(HeaderOp::Set {
+                name: "Set-Cookie".to_string(),
+                value: redirect.set_cookie,
             })
             .with_audit(AuditMetadata {
                 tags: vec![
@@ -1871,6 +1896,12 @@ impl AgentHandlerV2 for AuthAgent {
             if let Ok(mut buffer) = self.body_buffer.write() {
                 buffer.insert(event.metadata.correlation_id.clone(), Vec::new());
             }
+            if let Ok(mut cookies) = self.acs_cookies.write() {
+                cookies.insert(
+                    event.metadata.correlation_id.clone(),
+                    cookie_header(&event.headers),
+                );
+            }
 
             // Return needs_more_data to signal we need the request body
             return AgentResponse::needs_more_data();
@@ -1996,7 +2027,7 @@ impl AgentHandlerV2 for AuthAgent {
                 // If SAML is enabled and path should be protected, redirect to IdP
                 if saml_config.enabled && saml_config.should_protect_path(request_path) {
                     info!(path = %request_path, "No valid auth, redirecting to SAML IdP");
-                    match self.build_saml_redirect(request_path) {
+                    match self.build_saml_redirect(request_path, &event.headers) {
                         Ok(response) => return response,
                         Err(e) => {
                             warn!(error = %e, "Failed to create SAML redirect");
@@ -2119,6 +2150,12 @@ impl AgentHandlerV2 for AuthAgent {
                 };
                 buffer.remove(&event.correlation_id).unwrap_or_default()
             };
+            let cookies = self
+                .acs_cookies
+                .write()
+                .ok()
+                .and_then(|mut c| c.remove(&event.correlation_id))
+                .flatten();
 
             // Parse form data to get SAMLResponse (body_data is bytes)
             let body_str = match String::from_utf8(body_data) {
@@ -2189,7 +2226,11 @@ impl AgentHandlerV2 for AuthAgent {
             };
 
             // Process the SAML response
-            let assertion = match provider.process_response(&saml_response, session_store) {
+            let assertion = match provider.process_response(
+                &saml_response,
+                cookies.as_deref(),
+                session_store,
+            ) {
                 Ok(a) => a,
                 Err(e) => {
                     warn!(error = %e, "SAML assertion validation failed");
@@ -2202,6 +2243,16 @@ impl AgentHandlerV2 for AuthAgent {
                         reason_codes: vec!["SAML_VALIDATION_FAILED".to_string()],
                         ..Default::default()
                     });
+                }
+            };
+
+            // The answered request leaves the browser's request cookie.
+            let request_cookie = match provider
+                .request_cookie_after_login(cookies.as_deref(), &assertion.request_id)
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    return AgentResponse::block(500, Some("Internal error".to_string()));
                 }
             };
 
@@ -2234,6 +2285,10 @@ impl AgentHandlerV2 for AuthAgent {
                 .add_response_header(HeaderOp::Set {
                     name: "Set-Cookie".to_string(),
                     value: cookie,
+                })
+                .add_response_header(HeaderOp::Add {
+                    name: "Set-Cookie".to_string(),
+                    value: request_cookie,
                 })
                 .with_audit(AuditMetadata {
                     tags: vec![
@@ -3270,11 +3325,46 @@ mod tests {
 
     /// Post `xml` to the ACS the way the proxy delivers it: headers, then the
     /// form body base64-encoded in a body chunk.
-    async fn post_to_acs(agent: &AuthAgent, xml: &str, relay_state: &str) -> AgentResponse {
-        let headers = HashMap::from([(
+    /// The browser's `Cookie` header after a redirect to the IdP: the
+    /// request cookie it was given.
+    fn request_cookie(redirect: &AgentResponse) -> String {
+        let set_cookie = response_header(redirect, "Set-Cookie").expect("request cookie");
+        assert!(
+            set_cookie.starts_with("zentinel_saml_session_request="),
+            "{set_cookie}"
+        );
+        set_cookie.split(';').next().unwrap().to_string()
+    }
+
+    /// Every `Set-Cookie` the response sets, whether by `Set` or `Add`.
+    fn set_cookies(response: &AgentResponse) -> Vec<String> {
+        response
+            .response_headers
+            .iter()
+            .filter_map(|op| match op {
+                HeaderOp::Set { name, value } | HeaderOp::Add { name, value }
+                    if name == "Set-Cookie" =>
+                {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn post_to_acs(
+        agent: &AuthAgent,
+        xml: &str,
+        relay_state: &str,
+        cookie: Option<&str>,
+    ) -> AgentResponse {
+        let mut headers = HashMap::from([(
             "content-type".to_string(),
             vec!["application/x-www-form-urlencoded".to_string()],
         )]);
+        if let Some(cookie) = cookie {
+            headers.insert("cookie".to_string(), vec![cookie.to_string()]);
+        }
         let first = agent
             .on_request_headers(request_event("POST", "/saml/acs", headers))
             .await;
@@ -3313,9 +3403,10 @@ mod tests {
             "{location}"
         );
         let request_id = authn_request_id(&location);
+        let browser = request_cookie(&redirect);
 
         let xml = idp.signed_xml("alice@example.com", &request_id);
-        let login = post_to_acs(&agent, &xml, "/app").await;
+        let login = post_to_acs(&agent, &xml, "/app", Some(&browser)).await;
         assert!(
             matches!(login.decision, Decision::Block { status: 302, .. }),
             "{:?}",
@@ -3324,6 +3415,15 @@ mod tests {
         assert_eq!(response_header(&login, "Location").as_deref(), Some("/app"));
         let cookie = response_header(&login, "Set-Cookie").expect("session cookie");
         let cookie = cookie.split(';').next().unwrap().to_string();
+        assert!(cookie.starts_with("zentinel_saml_session="), "{cookie}");
+        // The answered request leaves the request cookie.
+        assert!(
+            set_cookies(&login).iter().any(
+                |c| c.starts_with("zentinel_saml_session_request=;") && c.contains("Max-Age=0")
+            ),
+            "{:?}",
+            set_cookies(&login)
+        );
 
         let headers = HashMap::from([("cookie".to_string(), vec![cookie])]);
         let authed = agent
@@ -3351,17 +3451,49 @@ mod tests {
             .on_request_headers(request_event("GET", "/app", HashMap::new()))
             .await;
         let request_id = authn_request_id(&response_header(&redirect, "Location").unwrap());
+        let browser = request_cookie(&redirect);
 
         let mut forged = idp.template("admin@example.com", &request_id);
         forged.signature = None;
         let xml = samael::traits::ToXml::to_string(&forged).unwrap();
-        let login = post_to_acs(&agent, &xml, "/app").await;
+        let login = post_to_acs(&agent, &xml, "/app", Some(&browser)).await;
         assert!(
             matches!(login.decision, Decision::Block { status: 401, .. }),
             "{:?}",
             login.decision
         );
         assert!(response_header(&login, "Set-Cookie").is_none());
+    }
+
+    /// #14, login CSRF through the agent: a signed response that answers the
+    /// attacker's own AuthnRequest, auto-posted from a victim's browser,
+    /// creates no session.
+    #[tokio::test]
+    async fn saml_response_from_a_browser_that_did_not_start_the_login_is_refused() {
+        let idp = saml::test_support::Idp::new();
+        let (_dir, agent) = saml_agent(&idp).await;
+
+        // The attacker starts a login and gets the IdP's signed answer.
+        let attacker = agent
+            .on_request_headers(request_event("GET", "/app", HashMap::new()))
+            .await;
+        let request_id = authn_request_id(&response_header(&attacker, "Location").unwrap());
+        let xml = idp.signed_xml("attacker@example.com", &request_id);
+
+        // The victim's browser: no login pending, or one of its own.
+        let victim = agent
+            .on_request_headers(request_event("GET", "/app", HashMap::new()))
+            .await;
+        let victim_cookie = request_cookie(&victim);
+        for cookie in [None, Some(victim_cookie.as_str())] {
+            let login = post_to_acs(&agent, &xml, "/app", cookie).await;
+            assert!(
+                matches!(login.decision, Decision::Block { status: 401, .. }),
+                "{cookie:?}: {:?}",
+                login.decision
+            );
+            assert!(set_cookies(&login).is_empty(), "{cookie:?}");
+        }
     }
 
     /// RelayState is not signed: it must not turn the ACS into an open
@@ -3376,8 +3508,9 @@ mod tests {
                 .on_request_headers(request_event("GET", "/app", HashMap::new()))
                 .await;
             let request_id = authn_request_id(&response_header(&redirect, "Location").unwrap());
+            let browser = request_cookie(&redirect);
             let xml = idp.signed_xml("alice@example.com", &request_id);
-            let login = post_to_acs(&agent, &xml, target).await;
+            let login = post_to_acs(&agent, &xml, target, Some(&browser)).await;
             assert_eq!(
                 response_header(&login, "Location").as_deref(),
                 Some("/"),

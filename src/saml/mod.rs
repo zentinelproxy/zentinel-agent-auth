@@ -2,6 +2,7 @@
 //!
 //! Provides SP-initiated SSO with assertion validation and session management.
 
+pub mod binding;
 pub mod config;
 pub mod provider;
 pub mod verify;
