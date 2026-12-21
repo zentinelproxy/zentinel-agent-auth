@@ -33,8 +33,8 @@ use zentinel_agent_protocol::v2::{
 };
 use zentinel_agent_protocol::EventType;
 use zentinel_agent_protocol::{
-    AgentResponse, AuditMetadata, HeaderOp, RequestBodyChunkEvent, RequestHeadersEvent,
-    ResponseHeadersEvent,
+    AgentResponse, AuditMetadata, HeaderOp, RequestBodyChunkEvent, RequestCompleteEvent,
+    RequestHeadersEvent, ResponseHeadersEvent,
 };
 
 use authz::{AuthzConfig, AuthzConfigJson, AuthzRequest, CedarAuthorizer};
@@ -386,6 +386,32 @@ enum ScimAuth {
     MissingScope,
 }
 
+/// The part of a request body received so far.
+struct BufferedBody {
+    /// The SCIM route the body is for; `None` for the ACS and token exchange.
+    scim_route: Option<ScimRoute>,
+    data: Vec<u8>,
+}
+
+impl BufferedBody {
+    fn new(scim_route: Option<ScimRoute>) -> Self {
+        Self {
+            scim_route,
+            data: Vec::new(),
+        }
+    }
+}
+
+/// `body_buffer` key of a token exchange request.
+fn exchange_buffer_key(correlation_id: &str) -> String {
+    format!("exchange:{correlation_id}")
+}
+
+/// `body_buffer` key of a SCIM write request.
+fn scim_buffer_key(correlation_id: &str) -> String {
+    format!("scim:{correlation_id}")
+}
+
 /// Authentication agent
 pub struct AuthAgent {
     config: RwLock<AuthConfig>,
@@ -395,8 +421,11 @@ pub struct AuthAgent {
     session_store: Option<Arc<SessionStore>>,
     /// SAML configuration.
     saml_config: RwLock<SamlConfig>,
-    /// Buffered request body for ACS/token exchange endpoint.
-    body_buffer: RwLock<HashMap<String, Vec<u8>>>,
+    /// Buffered request bodies for the ACS, token exchange and SCIM endpoints,
+    /// each kept from the request's headers until its last chunk or until the
+    /// proxy reports the request complete. Keys: the correlation ID (ACS),
+    /// `exchange:{id}` and `scim:{id}`.
+    body_buffer: RwLock<HashMap<String, BufferedBody>>,
     /// `Cookie` header of each ACS POST waiting for its body: it carries the
     /// SAML request cookie the response is checked against.
     acs_cookies: RwLock<HashMap<String, Option<String>>>,
@@ -803,6 +832,19 @@ impl AuthAgent {
         }
     }
 
+    /// Drop what the agent keeps for a request while it waits for its body:
+    /// the buffered body under each key form, and the ACS cookie.
+    fn release_request_state(&self, correlation_id: &str) {
+        if let Ok(mut buffer) = self.body_buffer.write() {
+            buffer.remove(correlation_id);
+            buffer.remove(&exchange_buffer_key(correlation_id));
+            buffer.remove(&scim_buffer_key(correlation_id));
+        }
+        if let Ok(mut cookies) = self.acs_cookies.write() {
+            cookies.remove(correlation_id);
+        }
+    }
+
     /// Handle token exchange request body.
     async fn handle_exchange_body(
         &self,
@@ -816,7 +858,10 @@ impl AuthAgent {
                     return AgentResponse::block(500, Some("Internal error".to_string()));
                 }
             };
-            buffer.remove(exchange_key).unwrap_or_default()
+            buffer
+                .remove(exchange_key)
+                .map(|body| body.data)
+                .unwrap_or_default()
         };
 
         let body_str = match String::from_utf8(body_data) {
@@ -1853,12 +1898,10 @@ impl AgentHandlerV2 for AuthAgent {
                     ScimRoute::CreateUser | ScimRoute::ReplaceUser(_) | ScimRoute::PatchUser(_) => {
                         debug!(route = ?route, "SCIM endpoint hit, waiting for body");
                         if let Ok(mut buffer) = self.body_buffer.write() {
-                            let key = format!(
-                                "scim:{}:{}",
-                                route_key(&route),
-                                event.metadata.correlation_id
+                            buffer.insert(
+                                scim_buffer_key(&event.metadata.correlation_id),
+                                BufferedBody::new(Some(route.clone())),
                             );
-                            buffer.insert(key, Vec::new());
                         }
                         return AgentResponse::needs_more_data();
                     }
@@ -1879,8 +1922,8 @@ impl AgentHandlerV2 for AuthAgent {
             // Store correlation ID for body buffering
             if let Ok(mut buffer) = self.body_buffer.write() {
                 buffer.insert(
-                    format!("exchange:{}", event.metadata.correlation_id),
-                    Vec::new(),
+                    exchange_buffer_key(&event.metadata.correlation_id),
+                    BufferedBody::new(None),
                 );
             }
 
@@ -1894,7 +1937,10 @@ impl AgentHandlerV2 for AuthAgent {
 
             // Store correlation ID for body buffering
             if let Ok(mut buffer) = self.body_buffer.write() {
-                buffer.insert(event.metadata.correlation_id.clone(), Vec::new());
+                buffer.insert(
+                    event.metadata.correlation_id.clone(),
+                    BufferedBody::new(None),
+                );
             }
             if let Ok(mut cookies) = self.acs_cookies.write() {
                 cookies.insert(
@@ -2063,15 +2109,12 @@ impl AgentHandlerV2 for AuthAgent {
 
     async fn on_request_body_chunk(&self, event: RequestBodyChunkEvent) -> AgentResponse {
         // Check if this is a token exchange request
-        let exchange_key = format!("exchange:{}", event.correlation_id);
+        let exchange_key = exchange_buffer_key(&event.correlation_id);
         let (is_exchange, scim_key) = {
             if let Ok(buffer) = self.body_buffer.read() {
                 let is_exchange = buffer.contains_key(&exchange_key);
-                // Find SCIM key by suffix match on correlation_id
-                let scim_key = buffer
-                    .keys()
-                    .find(|k| k.starts_with("scim:") && k.ends_with(&event.correlation_id))
-                    .cloned();
+                let scim_key = scim_buffer_key(&event.correlation_id);
+                let scim_key = buffer.contains_key(&scim_key).then_some(scim_key);
                 (is_exchange, scim_key)
             } else {
                 (false, None)
@@ -2089,9 +2132,11 @@ impl AgentHandlerV2 for AuthAgent {
             };
             if let Some(body) = buffer.get_mut(&key) {
                 match BASE64.decode(event.data.as_bytes()) {
-                    Ok(bytes) => body.extend_from_slice(&bytes),
+                    Ok(bytes) => body.data.extend_from_slice(&bytes),
                     Err(_) => {
-                        buffer.remove(&key);
+                        // The request ends here: nothing it kept stays.
+                        drop(buffer);
+                        self.release_request_state(&event.correlation_id);
                         return AgentResponse::block(400, Some("Invalid request body".to_string()));
                     }
                 }
@@ -2109,22 +2154,20 @@ impl AgentHandlerV2 for AuthAgent {
 
             // Handle SCIM body requests (POST/PUT/PATCH)
             if let Some(ref sk) = scim_key {
-                let body_data = {
+                let buffered = {
                     let mut buffer = match self.body_buffer.write() {
                         Ok(b) => b,
                         Err(_) => return scim_error_response(500, "Internal error"),
                     };
-                    buffer.remove(sk).unwrap_or_default()
+                    buffer.remove(sk)
                 };
 
-                let route = match parse_scim_buffer_key(sk) {
-                    Some(r) => r,
-                    None => {
-                        return scim_error_response(
-                            500,
-                            "Failed to parse SCIM route from buffer key",
-                        )
-                    }
+                let (route, body_data) = match buffered {
+                    Some(BufferedBody {
+                        scim_route: Some(route),
+                        data,
+                    }) => (route, data),
+                    _ => return scim_error_response(500, "SCIM request state not found"),
                 };
 
                 let scim_store = match &self.scim_store {
@@ -2148,7 +2191,10 @@ impl AgentHandlerV2 for AuthAgent {
                         return AgentResponse::block(500, Some("Internal error".to_string()));
                     }
                 };
-                buffer.remove(&event.correlation_id).unwrap_or_default()
+                buffer
+                    .remove(&event.correlation_id)
+                    .map(|body| body.data)
+                    .unwrap_or_default()
             };
             let cookies = self
                 .acs_cookies
@@ -2305,6 +2351,19 @@ impl AgentHandlerV2 for AuthAgent {
     }
 
     async fn on_response_headers(&self, _event: ResponseHeadersEvent) -> AgentResponse {
+        AgentResponse::default_allow()
+    }
+
+    /// Release the state of a request that has finished.
+    ///
+    /// The body handler removes the state on the last chunk. A request that
+    /// sends no body, is refused before its body, or whose client goes away
+    /// in the middle of it never reaches that chunk, so this is where its
+    /// state is released. The proxy sends the event at the end of every
+    /// request to each agent that took part, whatever its `events` list says
+    /// (Zentinel 26.11_3 and later).
+    async fn on_request_complete(&self, event: RequestCompleteEvent) -> AgentResponse {
+        self.release_request_state(&event.correlation_id);
         AgentResponse::default_allow()
     }
 }
@@ -2488,38 +2547,6 @@ fn request_target(event: &RequestHeadersEvent) -> (String, String) {
         event.method.clone()
     };
     (path, method.to_uppercase())
-}
-
-/// Convert a ScimRoute to a string key for body buffering.
-fn route_key(route: &ScimRoute) -> String {
-    match route {
-        ScimRoute::CreateUser => "create".to_string(),
-        ScimRoute::ReplaceUser(id) => format!("replace:{}", id),
-        ScimRoute::PatchUser(id) => format!("patch:{}", id),
-        ScimRoute::GetUser(id) => format!("get:{}", id),
-        ScimRoute::ListUsers => "list".to_string(),
-        ScimRoute::DeleteUser(id) => format!("delete:{}", id),
-    }
-}
-
-/// Parse a SCIM body buffer key back to a ScimRoute.
-fn parse_scim_buffer_key(key: &str) -> Option<ScimRoute> {
-    // Key format: "scim:{route_key}:{correlation_id}"
-    let rest = key.strip_prefix("scim:")?;
-    // Find the last ':' to split route_key from correlation_id
-    // route_key can contain ':' (e.g. "replace:uuid"), so we need to handle that
-    if rest.starts_with("create:") {
-        Some(ScimRoute::CreateUser)
-    } else if let Some(rest) = rest.strip_prefix("replace:") {
-        // rest is "{id}:{correlation_id}"
-        let id = rest.rsplit_once(':')?.0;
-        Some(ScimRoute::ReplaceUser(id.to_string()))
-    } else if let Some(rest) = rest.strip_prefix("patch:") {
-        let id = rest.rsplit_once(':')?.0;
-        Some(ScimRoute::PatchUser(id.to_string()))
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -3535,5 +3562,290 @@ mod tests {
         assert!(!agent.on_configure(config, None).await);
         assert!(!agent.get_saml_config().unwrap().enabled);
         assert_eq!(agent.config.read().unwrap().api_key_header, "X-API-Key");
+    }
+
+    // zentinelproxy/zentinel-agent-auth#19: the state kept for a request that
+    // waits for its body is released when the proxy reports the request
+    // complete.
+
+    /// The POSTs that wait for their body (the SAML ACS, token exchange and a
+    /// SCIM create), with the state each keeps from its headers:
+    /// `(body_buffer entries, acs_cookies entries)`.
+    const BODY_ENDPOINTS: [(&str, &str, (usize, usize)); 3] = [
+        ("saml-acs", "/saml/acs", (1, 1)),
+        ("token-exchange", "/token/exchange", (1, 0)),
+        ("scim-create", "/scim/v2/Users", (1, 0)),
+    ];
+
+    /// An agent with the SAML ACS, token exchange and SCIM enabled.
+    async fn body_agent() -> (tempfile::TempDir, AuthAgent) {
+        let idp = saml::test_support::Idp::new();
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = SessionStore::open(dir.path().join("sessions.redb"), 3600).unwrap();
+        let scim = ScimUserStore::open(dir.path().join("scim.redb")).unwrap();
+        let agent = AuthAgent::new(
+            test_config(),
+            Some(Arc::new(sessions)),
+            Some(Arc::new(scim)),
+        );
+        let config = serde_json::json!({
+            "saml": {
+                "enabled": true,
+                "entity-id": saml::test_support::SP_ENTITY,
+                "acs-url": saml::test_support::ACS_URL,
+                "acs-path": "/saml/acs",
+                "idp-sso-url": "https://idp.example.com/sso",
+                "idp-entity-id": saml::test_support::IDP_ENTITY,
+                "idp-certificate-pem": idp.cert_pem(),
+            },
+            "scim": { "enabled": true, "bearer-token": "static-scim-token", "use-oidc-auth": false },
+        });
+        assert!(agent.on_configure(config, None).await, "config refused");
+        // A configuration cannot enable token exchange (issue #6).
+        *agent.exchange_config.write().unwrap() = TokenExchangeConfig {
+            enabled: true,
+            ..TokenExchangeConfig::default()
+        };
+        (dir, agent)
+    }
+
+    /// The state the agent holds for requests waiting for their body:
+    /// `(body_buffer entries, acs_cookies entries)`.
+    fn held(agent: &AuthAgent) -> (usize, usize) {
+        (
+            agent.body_buffer.read().unwrap().len(),
+            agent.acs_cookies.read().unwrap().len(),
+        )
+    }
+
+    /// Send the headers of a request that waits for its body.
+    async fn start(agent: &AuthAgent, method: &str, correlation_id: &str, path: &str) {
+        let headers = HashMap::from([
+            (
+                "content-type".to_string(),
+                vec!["application/x-www-form-urlencoded".to_string()],
+            ),
+            (
+                "cookie".to_string(),
+                vec!["zentinel_saml_session_request=abc".to_string()],
+            ),
+            (
+                "authorization".to_string(),
+                vec!["Bearer static-scim-token".to_string()],
+            ),
+        ]);
+        let mut event = request_event(method, path, headers);
+        event.metadata.correlation_id = correlation_id.to_string();
+        let response = agent.on_request_headers(event).await;
+        assert!(
+            response.needs_more,
+            "{method} {path} must wait for the body"
+        );
+    }
+
+    fn body_chunk(correlation_id: &str, is_last: bool, body: &str) -> RequestBodyChunkEvent {
+        RequestBodyChunkEvent {
+            correlation_id: correlation_id.to_string(),
+            data: BASE64.encode(body),
+            is_last,
+            total_size: None,
+            chunk_index: 0,
+            bytes_received: body.len(),
+        }
+    }
+
+    fn complete_event(correlation_id: &str) -> RequestCompleteEvent {
+        RequestCompleteEvent {
+            correlation_id: correlation_id.to_string(),
+            status: 200,
+            duration_ms: 5,
+            request_body_size: 0,
+            response_body_size: 0,
+            upstream_attempts: 1,
+            upstream: None,
+            from_cache: false,
+            error: None,
+        }
+    }
+
+    /// A request that sends no body (Content-Length 0) never gets a body
+    /// chunk, so only the request-complete event can release its state.
+    #[tokio::test]
+    async fn state_of_a_request_without_a_body_is_released_on_complete() {
+        for (name, path, expected) in BODY_ENDPOINTS {
+            let (_dir, agent) = body_agent().await;
+
+            start(&agent, "POST", "no-body", path).await;
+            assert_eq!(held(&agent), expected, "{name}");
+
+            let response = agent.on_request_complete(complete_event("no-body")).await;
+            assert!(matches!(response.decision, Decision::Allow), "{name}");
+            assert_eq!(held(&agent), (0, 0), "{name}");
+        }
+    }
+
+    /// A client that goes away in the middle of its body never sends the last
+    /// chunk.
+    #[tokio::test]
+    async fn state_of_a_request_cut_off_mid_body_is_released_on_complete() {
+        for (name, path, expected) in BODY_ENDPOINTS {
+            let (_dir, agent) = body_agent().await;
+
+            start(&agent, "POST", "cut-off", path).await;
+            let response = agent
+                .on_request_body_chunk(body_chunk("cut-off", false, "{\"userName\":"))
+                .await;
+            assert!(response.needs_more, "{name}");
+            assert_eq!(held(&agent), expected, "{name}");
+
+            let response = agent.on_request_complete(complete_event("cut-off")).await;
+            assert!(matches!(response.decision, Decision::Allow), "{name}");
+            assert_eq!(held(&agent), (0, 0), "{name}");
+        }
+    }
+
+    /// A request whose last chunk arrived has already given up its state, so
+    /// the request-complete event that follows has nothing to remove.
+    #[tokio::test]
+    async fn complete_after_the_last_body_chunk_changes_nothing() {
+        for (name, path, _) in BODY_ENDPOINTS {
+            let (_dir, agent) = body_agent().await;
+            // Another request still waiting for its body.
+            start(&agent, "POST", "other", "/scim/v2/Users").await;
+
+            start(&agent, "POST", "whole", path).await;
+            agent
+                .on_request_body_chunk(body_chunk("whole", true, r#"{"userName":"alice"}"#))
+                .await;
+            assert_eq!(held(&agent), (1, 0), "{name}");
+
+            let response = agent.on_request_complete(complete_event("whole")).await;
+            assert!(matches!(response.decision, Decision::Allow), "{name}");
+            assert_eq!(held(&agent), (1, 0), "{name}");
+        }
+    }
+
+    /// The proxy sends the event to every agent of the route, including for a
+    /// request this agent never saw; that, and a second event for the same
+    /// request, must leave other requests alone.
+    #[tokio::test]
+    async fn complete_for_an_unknown_request_changes_nothing() {
+        let (_dir, agent) = body_agent().await;
+
+        let response = agent.on_request_complete(complete_event("unknown")).await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent), (0, 0));
+
+        for (_, path, _) in BODY_ENDPOINTS {
+            start(&agent, "POST", &format!("id-{path}"), path).await;
+        }
+        assert_eq!(held(&agent), (3, 1));
+
+        agent.on_request_complete(complete_event("unknown")).await;
+        assert_eq!(held(&agent), (3, 1));
+
+        // Each event releases its own request and no other, once.
+        for ((_, path, _), left) in BODY_ENDPOINTS.into_iter().zip([(2, 0), (1, 0), (0, 0)]) {
+            let id = format!("id-{path}");
+            agent.on_request_complete(complete_event(&id)).await;
+            assert_eq!(held(&agent), left, "{path}");
+            agent.on_request_complete(complete_event(&id)).await;
+            assert_eq!(held(&agent), left, "{path} again");
+        }
+    }
+
+    /// A body that does not decode ends the request; the cookie of an ACS
+    /// POST is released with its body.
+    #[tokio::test]
+    async fn a_body_that_does_not_decode_releases_all_state_of_the_request() {
+        for (name, path, _) in BODY_ENDPOINTS {
+            let (_dir, agent) = body_agent().await;
+
+            start(&agent, "POST", "bad-body", path).await;
+            let response = agent
+                .on_request_body_chunk(RequestBodyChunkEvent {
+                    correlation_id: "bad-body".to_string(),
+                    data: "!!! not base64 !!!".to_string(),
+                    is_last: false,
+                    total_size: None,
+                    chunk_index: 0,
+                    bytes_received: 0,
+                })
+                .await;
+            assert_eq!(block_status(&response), Some(400), "{name}");
+            assert_eq!(held(&agent), (0, 0), "{name}");
+        }
+    }
+
+    /// Two SCIM writes in flight at once, their chunks interleaved, each
+    /// reach their own route.
+    #[tokio::test]
+    async fn scim_bodies_reach_their_own_route_with_two_requests_in_flight() {
+        let (_dir, agent) = body_agent().await;
+        let store = agent.scim_store.clone().unwrap();
+
+        start(&agent, "POST", "setup", "/scim/v2/Users").await;
+        let created = agent
+            .on_request_body_chunk(body_chunk("setup", true, r#"{"userName":"alice"}"#))
+            .await;
+        assert_eq!(block_status(&created), Some(201));
+        let id = store.get_by_username("alice").unwrap().unwrap().id;
+
+        start(&agent, "PUT", "replace", &format!("/scim/v2/Users/{id}")).await;
+        start(&agent, "POST", "create", "/scim/v2/Users").await;
+        assert_eq!(held(&agent), (2, 0));
+
+        let first_half = agent
+            .on_request_body_chunk(body_chunk("replace", false, r#"{"userName":"#))
+            .await;
+        assert!(first_half.needs_more);
+        let created = agent
+            .on_request_body_chunk(body_chunk("create", true, r#"{"userName":"bob"}"#))
+            .await;
+        assert_eq!(block_status(&created), Some(201));
+        assert_eq!(held(&agent), (1, 0));
+        let replaced = agent
+            .on_request_body_chunk(body_chunk("replace", true, r#""alice2"}"#))
+            .await;
+        assert_eq!(block_status(&replaced), Some(200));
+        assert_eq!(held(&agent), (0, 0));
+
+        assert!(store.get_by_username("bob").unwrap().is_some());
+        assert!(store.get_by_username("alice2").unwrap().is_some());
+        assert!(store.get_by_username("alice").unwrap().is_none());
+    }
+
+    /// An entry is found by the request's whole correlation ID: another
+    /// request whose ID only ends the same way does not stand in for it.
+    #[tokio::test]
+    async fn a_request_does_not_take_the_entry_of_an_id_that_ends_like_its_own() {
+        let (_dir, agent) = body_agent().await;
+
+        start(&agent, "POST", "scim-request-7", "/scim/v2/Users").await;
+        start(&agent, "POST", "7", "/saml/acs").await;
+        assert_eq!(held(&agent), (2, 1));
+
+        // An ACS form without a SAMLResponse: the ACS answers it.
+        let response = agent
+            .on_request_body_chunk(body_chunk("7", true, "RelayState=%2F"))
+            .await;
+        match response.decision {
+            Decision::Block { status, body, .. } => {
+                assert_eq!(status, 400);
+                assert_eq!(body.as_deref(), Some("Missing SAMLResponse"));
+            }
+            other => panic!("expected the ACS to refuse the form, got {other:?}"),
+        }
+        // The SCIM request still waits for its own body.
+        assert_eq!(held(&agent), (1, 0));
+        let created = agent
+            .on_request_body_chunk(body_chunk(
+                "scim-request-7",
+                true,
+                r#"{"userName":"carol"}"#,
+            ))
+            .await;
+        assert_eq!(block_status(&created), Some(201));
+        assert_eq!(held(&agent), (0, 0));
     }
 }
