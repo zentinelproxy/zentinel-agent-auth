@@ -92,10 +92,14 @@ curl http://localhost:8080/                                   # 401
 ## Install
 
 In the Zentinel bundle from 26.10_8: `zentinel bundle install auth` installs
-the `0.3.0` release the bundle lock pins, built from its tag and smoke-tested
+the release the bundle lock pins, built from its tag and smoke-tested
 behind a real Zentinel for `linux-x86_64`, `linux-aarch64` and
 `darwin-aarch64`. Zentinel binaries up to 0.6.50 (26.10_7) keep a compiled-in
 lock that does not list auth, so there the command fails.
+
+The macOS binary needs Homebrew's current `libxmlsec1`: run
+`brew install libxmlsec1`, or `brew upgrade libxmlsec1` if the agent stops at
+startup with `Library not loaded: ...libxmlsec1-openssl...`.
 
 ### From source (recommended)
 

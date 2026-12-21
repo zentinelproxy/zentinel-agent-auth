@@ -22,6 +22,9 @@
 //!   has exactly one `Reference`, and that Reference names the ID of the
 //!   element it sits in (an enveloped signature over its own parent);
 //! - no `ds:Object` (content a signature carries without covering it);
+//! - no element with more than [`MAX_ATTRIBUTES`] attributes, checked on the
+//!   text before it is parsed: libxml2 before 2.12 takes quadratic time in
+//!   the number of attributes of an element;
 //! - at least one such signature exists: an unsigned response never reaches
 //!   the parser.
 
@@ -46,6 +49,10 @@ fn same(a: &Node, b: &Node) -> bool {
     a.node_ptr() == b.node_ptr()
 }
 
+/// The most attributes (namespace declarations included) an element may have.
+/// SAML defines fewer than ten for any element.
+const MAX_ATTRIBUTES: usize = 100;
+
 /// Check that `xml` is a SAML Response of the shape described in the module
 /// documentation. Does not verify any signature.
 pub fn check_response_structure(xml: &str) -> Result<()> {
@@ -58,6 +65,8 @@ pub fn check_response_structure(xml: &str) -> Result<()> {
     if xml.contains("<!DOCTYPE") || xml.contains("<!ENTITY") {
         bail!("SAML response contains a DTD");
     }
+
+    check_attribute_counts(xml)?;
 
     let doc = Parser::default()
         .parse_string(xml)
@@ -171,6 +180,46 @@ pub fn check_response_structure(xml: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse an element with more than [`MAX_ATTRIBUTES`] attributes, in one pass
+/// over the text.
+///
+/// XML allows no `<` inside a tag, not even in an attribute value, so a tag
+/// that has one is refused. Every `<` therefore starts a tag here, and no quote
+/// placed before it (in a comment or in CDATA, say) can hide the attributes
+/// that follow it.
+fn check_attribute_counts(xml: &str) -> Result<()> {
+    let mut in_tag = false;
+    let mut quote = None;
+    let mut attributes = 0;
+    for byte in xml.bytes() {
+        match (byte, quote) {
+            (b'<', _) if in_tag => bail!("SAML response has a `<` inside a tag"),
+            (b'<', _) => {
+                in_tag = true;
+                attributes = 0;
+            }
+            _ if !in_tag => {}
+            (_, Some(q)) => {
+                if byte == q {
+                    quote = None;
+                }
+            }
+            (b'"' | b'\'', None) => quote = Some(byte),
+            (b'>', None) => in_tag = false,
+            (b'=', None) => {
+                attributes += 1;
+                if attributes > MAX_ATTRIBUTES {
+                    bail!(
+                        "SAML response has an element with more than {MAX_ATTRIBUTES} attributes"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// How many attributes of `node` have the local name `ID` or `id`, whatever
 /// their namespace.
 fn id_attribute_count(node: &Node) -> usize {
@@ -221,4 +270,60 @@ fn check_utf8_only(xml: &str) -> Result<()> {
         bail!("SAML response declares the encoding {value:?}; only UTF-8 is accepted");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn element(attributes: usize) -> String {
+        let attributes: String = (0..attributes).map(|i| format!(" a{i}=\"\"")).collect();
+        format!("<r{attributes}/>")
+    }
+
+    #[test]
+    fn an_element_with_too_many_attributes_is_refused() {
+        assert!(check_attribute_counts(&element(MAX_ATTRIBUTES)).is_ok());
+        let err = check_attribute_counts(&element(MAX_ATTRIBUTES + 1)).unwrap_err();
+        assert!(err.to_string().contains("attributes"), "{err}");
+
+        // The limit is per element, not for the document.
+        let many = format!("<x>{}</x>", element(MAX_ATTRIBUTES).repeat(3));
+        assert!(check_attribute_counts(&many).is_ok());
+    }
+
+    /// The check runs before the document is parsed.
+    #[test]
+    fn too_many_attributes_are_refused_by_the_structure_check() {
+        let err = check_response_structure(&element(100_000)).unwrap_err();
+        assert!(err.to_string().contains("attributes"), "{err}");
+    }
+
+    #[test]
+    fn values_and_text_are_not_counted_as_attributes() {
+        let equals = "=".repeat(MAX_ATTRIBUTES + 1);
+        for xml in [
+            format!("<r a=\"{equals}\"/>"),
+            format!("<r a='\"{equals}>{equals}'/>"),
+            format!("<r>{equals}\"'</r>"),
+        ] {
+            assert!(check_attribute_counts(&xml).is_ok(), "{xml}");
+        }
+    }
+
+    /// A quote before the element must not hide its attributes.
+    #[test]
+    fn attributes_cannot_be_hidden_behind_a_quote() {
+        let element = element(MAX_ATTRIBUTES + 1);
+        for before in [
+            "<x a=\"",
+            "<!-- \" -->",
+            "<![CDATA[ ' ]]>",
+            "<?p \" ?>",
+            "\"'",
+        ] {
+            let xml = format!("{before}{element}");
+            assert!(check_attribute_counts(&xml).is_err(), "{before}");
+        }
+    }
 }

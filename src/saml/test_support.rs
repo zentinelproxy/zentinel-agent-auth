@@ -2,6 +2,7 @@
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::{Duration, Utc};
+use samael::crypto::{CertificateDer, Crypto, CryptoProvider};
 use samael::idp::{
     response_builder::build_response_template, CertificateParams, IdentityProvider, KeyType, Rsa,
 };
@@ -15,7 +16,7 @@ pub(crate) const IDP_ENTITY: &str = "https://idp.example.com";
 
 pub(crate) struct Idp {
     idp: IdentityProvider,
-    cert_der: Vec<u8>,
+    cert_der: CertificateDer,
 }
 
 impl Idp {
@@ -32,7 +33,7 @@ impl Idp {
     }
 
     pub(crate) fn cert_pem(&self) -> String {
-        let b64 = BASE64.encode(&self.cert_der);
+        let b64 = BASE64.encode(self.cert_der.der_data());
         let lines: Vec<&str> = b64
             .as_bytes()
             .chunks(64)
@@ -99,6 +100,6 @@ impl Idp {
 
     fn sign(&self, response: &Response) -> String {
         let unsigned = response.to_string().unwrap();
-        samael::crypto::sign_xml(unsigned, &self.idp.export_private_key_der().unwrap()).unwrap()
+        Crypto::sign_xml(unsigned, &self.idp.export_private_key_der().unwrap()).unwrap()
     }
 }
