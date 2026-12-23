@@ -1,8 +1,8 @@
 <p align="center">
   <a href="https://zentinelproxy.io">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/banner/zentinel-agent-auth-banner-on-dark.svg">
-      <img alt="Zentinel Auth agent" src="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/banner/zentinel-agent-auth-banner-on-light.svg" height="64">
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/readme/zentinel-agent-auth-dark.webp">
+      <img alt="Zentinel Auth agent: Checks who is asking, tells the upstream." src="https://raw.githubusercontent.com/zentinelproxy/design/main/marks/readme/zentinel-agent-auth-light.webp">
     </picture>
   </a>
 </p>
